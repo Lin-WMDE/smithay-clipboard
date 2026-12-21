@@ -19,20 +19,26 @@ pub fn spawn<T: 'static + Send + Clone>(
     name: String,
     display: Connection,
     rx_chan: Channel<Command<T>>,
-    worker_replier: Sender<Result<(Vec<u8>, MimeType)>>,
 ) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name(name)
         .spawn(move || {
-            worker_impl(display, rx_chan, worker_replier);
+            worker_impl(display, rx_chan);
         })
         .ok()
 }
 
+/// Where the worker sends the result of one load.
+pub type LoadReply = Sender<Result<(Vec<u8>, MimeType)>>;
+
 /// Clipboard worker thread command.
 pub enum Command<T> {
-    /// Loads data for the first available mime type in the provided list.
-    Load(Cow<'static, [MimeType]>, Target),
+    /// Loads data for the first available mime type in the provided list. Each request
+    /// carries its own reply channel, so an answer that comes after the caller gave up
+    /// cannot reach the next caller.
+    Load(Cow<'static, [MimeType]>, Target, LoadReply),
+    /// Lists the mime types the selection offers, without reading any data.
+    MimeTypes(Target, Sender<Result<Vec<String>>>),
     /// Store Data with the given mime types.
     Store(Box<dyn AsMimeTypes + Send>, Target),
     #[cfg(feature = "dnd")]
@@ -45,11 +51,7 @@ pub enum Command<T> {
 }
 
 /// Handle clipboard requests.
-fn worker_impl<T: 'static + Clone>(
-    connection: Connection,
-    rx_chan: Channel<Command<T>>,
-    reply_tx: Sender<Result<(Vec<u8>, MimeType)>>,
-) {
+fn worker_impl<T: 'static + Clone>(connection: Connection, rx_chan: Channel<Command<T>>) {
     let (globals, event_queue) = match registry_queue_init(&connection) {
         Ok(data) => data,
         Err(_) => return,
@@ -58,8 +60,7 @@ fn worker_impl<T: 'static + Clone>(
     let mut event_loop = EventLoop::<State<T>>::try_new().unwrap();
     let loop_handle = event_loop.handle();
 
-    let mut state = match State::new(&globals, &event_queue.handle(), loop_handle.clone(), reply_tx)
-    {
+    let mut state = match State::new(&globals, &event_queue.handle(), loop_handle.clone()) {
         Some(state) => state,
         None => return,
     };
@@ -72,22 +73,22 @@ fn worker_impl<T: 'static + Clone>(
                     Command::Store(data, target) => {
                         state.store_selection(target, data);
                     },
-                    Command::Load(mime_types, Target::Clipboard)
-                        if state.data_device_manager_state.is_some() =>
-                    {
-                        if let Err(err) = state.load(Target::Clipboard, &mime_types) {
-                            let _ = state.reply_tx.send(Err(err));
+                    Command::Load(mime_types, target, reply) if state.supports(target) => {
+                        if let Err(err) = state.load(target, &mime_types, reply.clone()) {
+                            let _ = reply.send(Err(err));
                         }
                     },
-                    Command::Load(mime_types, Target::Primary)
-                        if state.primary_selection_manager_state.is_some() =>
-                    {
-                        if let Err(err) = state.load(Target::Primary, &mime_types) {
-                            let _ = state.reply_tx.send(Err(err));
-                        }
+                    Command::Load(_, _, reply) => {
+                        let _ = reply.send(Err(Error::new(
+                            ErrorKind::Other,
+                            "requested selection is not supported",
+                        )));
                     },
-                    Command::Load(..) => {
-                        let _ = state.reply_tx.send(Err(Error::new(
+                    Command::MimeTypes(target, reply) if state.supports(target) => {
+                        let _ = reply.send(state.offered_mime_types(target));
+                    },
+                    Command::MimeTypes(_, reply) => {
+                        let _ = reply.send(Err(Error::new(
                             ErrorKind::Other,
                             "requested selection is not supported",
                         )));

@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 use sctk::compositor::{CompositorHandler, CompositorState};
 use sctk::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
@@ -16,6 +16,7 @@ use sctk::output::{OutputHandler, OutputState};
 use sctk::primary_selection::device::{PrimarySelectionDevice, PrimarySelectionDeviceHandler};
 use sctk::primary_selection::selection::{PrimarySelectionSource, PrimarySelectionSourceHandler};
 use sctk::primary_selection::PrimarySelectionManagerState;
+use sctk::reexports::calloop::timer::{TimeoutAction, Timer};
 use sctk::reexports::client::protocol::wl_output::WlOutput;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::registry::{ProvidesRegistryState, RegistryState};
@@ -48,10 +49,12 @@ use crate::dnd::{DndEvent, DndSurface};
 use crate::mime::{AsMimeTypes, MimeType};
 use crate::text::Text;
 
+/// How long a load waits for the owner of the selection to send all of the data.
+pub const LOAD_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct State<T> {
     pub primary_selection_manager_state: Option<PrimarySelectionManagerState>,
     pub data_device_manager_state: Option<DataDeviceManagerState>,
-    pub reply_tx: Sender<Result<(Vec<u8>, MimeType)>>,
     pub exit: bool,
 
     registry_state: RegistryState,
@@ -86,7 +89,6 @@ impl<T: 'static + Clone> State<T> {
         globals: &GlobalList,
         queue_handle: &QueueHandle<Self>,
         loop_handle: LoopHandle<'static, Self>,
-        reply_tx: Sender<Result<(Vec<u8>, MimeType)>>,
     ) -> Option<Self> {
         let mut seats = HashMap::new();
 
@@ -122,7 +124,6 @@ impl<T: 'static + Clone> State<T> {
             loop_handle,
             exit: false,
             seat_state,
-            reply_tx,
             seats,
             primary_selection_mime_types: Rc::new(Default::default()),
             data_selection_mime_types: Rc::new(Default::default()),
@@ -171,8 +172,56 @@ impl<T: 'static + Clone> State<T> {
         Some(())
     }
 
+    /// Whether the compositor offers the given selection at all.
+    pub fn supports(&self, ty: Target) -> bool {
+        match ty {
+            Target::Clipboard => self.data_device_manager_state.is_some(),
+            Target::Primary => self.primary_selection_manager_state.is_some(),
+        }
+    }
+
+    /// The mime types the selection of the given target offers. Read from the offer itself,
+    /// so no data moves and the owner of the selection is not asked anything.
+    pub fn offered_mime_types(&mut self, ty: Target) -> Result<Vec<String>> {
+        let latest = self
+            .latest_seat
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorKind::Other, "no events received on any seat"))?;
+        let seat = self
+            .seats
+            .get_mut(latest)
+            .ok_or_else(|| Error::new(ErrorKind::Other, "active seat lost"))?;
+
+        if !seat.has_focus {
+            return Err(Error::new(ErrorKind::Other, "client doesn't have focus"));
+        }
+
+        let offered = match ty {
+            Target::Clipboard => seat
+                .data_device
+                .as_ref()
+                .and_then(|data| data.data().selection_offer())
+                .map(|offer| offer.with_mime_types(|mime_types| mime_types.to_vec())),
+            Target::Primary => seat
+                .primary_device
+                .as_ref()
+                .and_then(|data| data.data().selection_offer())
+                .map(|offer| offer.with_mime_types(|mime_types| mime_types.to_vec())),
+        };
+        Ok(offered.unwrap_or_default())
+    }
+
     /// Load data for the given target.
-    pub fn load(&mut self, ty: Target, allowed_mime_types: &[MimeType]) -> Result<()> {
+    ///
+    /// The read gives up after [`LOAD_TIMEOUT`] even if the owner of the selection never
+    /// closes its end of the pipe: the source is removed and the pipe dropped, so a hung
+    /// owner cannot pile up open pipes in the worker.
+    pub fn load(
+        &mut self,
+        ty: Target,
+        allowed_mime_types: &[MimeType],
+        reply: crate::worker::LoadReply,
+    ) -> Result<()> {
         let latest = self
             .latest_seat
             .as_ref()
@@ -234,25 +283,44 @@ impl<T: 'static + Clone> State<T> {
 
         let mut reader_buffer = [0; 4096];
         let mut content = Vec::new();
-        let _ = self.loop_handle.insert_source(read_pipe, move |_, file, state| {
-            let file = unsafe { file.get_mut() };
-            loop {
-                match file.read(&mut reader_buffer) {
-                    Ok(0) => {
-                        let _ = state
-                            .reply_tx
-                            .send(Ok((mem::take(&mut content), mem::take(&mut mime_type))));
-                        break PostAction::Remove;
-                    },
-                    Ok(n) => content.extend_from_slice(&reader_buffer[..n]),
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => break PostAction::Continue,
-                    Err(err) => {
-                        let _ = state.reply_tx.send(Err(err));
-                        break PostAction::Remove;
-                    },
-                };
-            }
-        });
+        let timeout_reply = reply.clone();
+        let token = self
+            .loop_handle
+            .insert_source(read_pipe, move |_, file, _| {
+                let file = unsafe { file.get_mut() };
+                loop {
+                    match file.read(&mut reader_buffer) {
+                        Ok(0) => {
+                            let _ =
+                                reply.send(Ok((mem::take(&mut content), mem::take(&mut mime_type))));
+                            break PostAction::Remove;
+                        },
+                        Ok(n) => content.extend_from_slice(&reader_buffer[..n]),
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            break PostAction::Continue
+                        },
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            break PostAction::Remove;
+                        },
+                    };
+                }
+            })
+            .map_err(|err| Error::new(ErrorKind::Other, err.to_string()))?;
+
+        // Removing a source that already finished is a no-op.
+        let handle = self.loop_handle.clone();
+        let _ = self.loop_handle.insert_source(
+            Timer::from_duration(LOAD_TIMEOUT),
+            move |_, _, _| {
+                handle.remove(token);
+                let _ = timeout_reply.send(Err(Error::new(
+                    ErrorKind::TimedOut,
+                    "the owner of the selection did not send the data",
+                )));
+                TimeoutAction::Drop
+            },
+        );
 
         Ok(())
     }

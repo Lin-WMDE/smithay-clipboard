@@ -194,7 +194,7 @@ where
         dnd_state.set_actions(self.dnd_state.selected_action, self.dnd_state.selected_action);
         dnd_state.accept_mime_type(dnd_state.serial, Some(mime.to_string()));
 
-        _ = self.load_dnd(mime, false);
+        _ = self.load_dnd(mime, None);
     }
 
     pub(crate) fn offer_enter(
@@ -296,9 +296,9 @@ where
                 self.dnd_state.dnd_source = None;
                 self.pool.remove(&0);
             },
-            DndRequest::Peek(mime_type) => {
-                if let Err(err) = self.load_dnd(mime_type, true) {
-                    _ = self.reply_tx.send(Err(err));
+            DndRequest::Peek(mime_type, reply) => {
+                if let Err(err) = self.load_dnd(mime_type, Some(reply.clone())) {
+                    _ = reply.send(Err(err));
                 }
             },
         };
@@ -408,13 +408,19 @@ where
         offer.set_actions(a, a);
 
         if let Some(mime_type) = self.dnd_state.selected_mime.clone() {
-            _ = self.load_dnd(mime_type, false);
+            _ = self.load_dnd(mime_type, None);
         }
         Ok(())
     }
 
     /// Load data for the given target.
-    pub fn load_dnd(&mut self, mut mime_type: MimeType, peek: bool) -> std::io::Result<()> {
+    /// Read the drag offer. With `peek`, the data goes back on that channel and the offer is
+    /// not finished; without it, the data goes to the DnD event sender.
+    pub fn load_dnd(
+        &mut self,
+        mut mime_type: MimeType,
+        peek: Option<crate::worker::LoadReply>,
+    ) -> std::io::Result<()> {
         let cur_id = self.cur_id();
         let latest = self
             .latest_seat
@@ -447,14 +453,12 @@ where
                 match file.read(&mut reader_buffer) {
                     Ok(0) => {
                         // only finish if not peeking
-                        if !peek {
+                        if peek.is_none() {
                             offer.finish();
                         }
 
-                        if peek {
-                            _ = state
-                                .reply_tx
-                                .send(Ok((mem::take(&mut content), mem::take(&mut mime_type))));
+                        if let Some(reply) = peek.as_ref() {
+                            _ = reply.send(Ok((mem::take(&mut content), mem::take(&mut mime_type))));
                         } else if let Some(tx) = state.dnd_state.sender.as_ref() {
                             let _ = tx.send(DndEvent::Offer(cur_id, OfferEvent::Data {
                                 data: mem::take(&mut content),
@@ -466,8 +470,8 @@ where
                     Ok(n) => content.extend_from_slice(&reader_buffer[..n]),
                     Err(err) if err.kind() == ErrorKind::WouldBlock => break PostAction::Continue,
                     Err(err) => {
-                        if peek {
-                            let _ = state.reply_tx.send(Err(err));
+                        if let Some(reply) = peek.as_ref() {
+                            let _ = reply.send(Err(err));
                         }
                         break PostAction::Remove;
                     },

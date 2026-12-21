@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::ffi::c_void;
 use std::io::Result;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, RecvTimeoutError};
 
 use sctk::reexports::calloop::channel::{self, Sender};
 use sctk::reexports::client::backend::Backend;
@@ -30,7 +30,6 @@ pub type SimpleClipboard = Clipboard<WlSurface>;
 /// Access to a Wayland clipboard.
 pub struct Clipboard<T> {
     request_sender: Sender<worker::Command<T>>,
-    request_receiver: Receiver<Result<(Vec<u8>, MimeType)>>,
     clipboard_thread: Option<std::thread::JoinHandle<()>>,
     connection: Connection,
 }
@@ -47,16 +46,14 @@ impl<T: 'static + Send + Clone> Clipboard<T> {
         let backend = unsafe { Backend::from_foreign_display(display.cast()) };
         let connection = Connection::from_backend(backend);
 
-        // Create channel to send data to clipboard thread.
+        // Create channel to send data to clipboard thread. Each load brings its own channel
+        // for the reply.
         let (request_sender, rx_chan) = channel::channel();
-        // Create channel to get data from the clipboard thread.
-        let (clipboard_reply_sender, request_receiver) = mpsc::channel();
 
         let name = String::from("smithay-clipboard");
-        let clipboard_thread =
-            worker::spawn(name, connection.clone(), rx_chan, clipboard_reply_sender);
+        let clipboard_thread = worker::spawn(name, connection.clone(), rx_chan);
 
-        Self { request_receiver, request_sender, clipboard_thread, connection }
+        Self { request_sender, clipboard_thread, connection }
     }
 
     /// Load custom clipboard data.
@@ -151,14 +148,45 @@ impl<T: 'static + Send + Clone> Clipboard<T> {
         self.store_primary(Text(text.into()));
     }
 
+    /// The mime types the clipboard offers, without reading any data.
+    ///
+    /// Answered from the offer the compositor sent, so it does not wait on the owner of the
+    /// selection: the way to tell whether something can be pasted.
+    pub fn mime_types(&self) -> Result<Vec<String>> {
+        self.mime_types_inner(Target::Clipboard)
+    }
+
+    /// The mime types the primary clipboard offers, without reading any data.
+    pub fn primary_mime_types(&self) -> Result<Vec<String>> {
+        self.mime_types_inner(Target::Primary)
+    }
+
+    fn mime_types_inner(&self, target: Target) -> Result<Vec<String>> {
+        let (reply, answer) = mpsc::channel();
+        let _ = self.request_sender.send(worker::Command::MimeTypes(target, reply));
+        match answer.recv_timeout(state::LOAD_TIMEOUT) {
+            Ok(res) => res,
+            Err(RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the clipboard worker did not answer",
+            )),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "clipboard is dead."))
+            },
+        }
+    }
+
     fn load_inner<D: TryFrom<(Vec<u8>, MimeType)> + 'static>(
         &self,
         target: Target,
         allowed: impl Into<Cow<'static, [MimeType]>>,
     ) -> Result<D> {
-        let _ = self.request_sender.send(worker::Command::Load(allowed.into(), target));
+        let (reply, answer) = mpsc::channel();
+        let _ = self.request_sender.send(worker::Command::Load(allowed.into(), target, reply));
 
-        match self.request_receiver.recv() {
+        // The worker gives up on the owner of the selection after LOAD_TIMEOUT; the margin
+        // covers the worker reaching the request.
+        match answer.recv_timeout(state::LOAD_TIMEOUT + std::time::Duration::from_millis(500)) {
             Ok(res) => res.and_then(|(data, mime)| {
                 D::try_from((data, mime)).map_err(|_| {
                     std::io::Error::new(
@@ -167,9 +195,15 @@ impl<T: 'static + Send + Clone> Clipboard<T> {
                     )
                 })
             }),
+            Err(RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the owner of the selection did not send the data",
+            )),
             // The clipboard thread is dead, however we shouldn't crash downstream,
             // so propogating an error.
-            Err(_) => Err(std::io::Error::new(std::io::ErrorKind::Other, "clipboard is dead.")),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "clipboard is dead."))
+            },
         }
     }
 

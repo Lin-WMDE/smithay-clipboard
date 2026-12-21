@@ -149,8 +149,8 @@ pub enum DndRequest<T> {
         content: Box<dyn AsMimeTypes + Send>,
         actions: DndAction,
     },
-    /// Peek the data of an active DnD offer
-    Peek(MimeType),
+    /// Peek the data of an active DnD offer, answered on the request's own channel
+    Peek(MimeType, crate::worker::LoadReply),
     /// Set the DnD action chosen by the user.
     SetAction(DndAction),
     /// End an active DnD Source
@@ -255,16 +255,17 @@ impl<T: RawSurface> Clipboard<T> {
             return Err(std::io::Error::new(std::io::ErrorKind::Other, "No mime type provided."));
         };
 
+        let (reply, answer) = std::sync::mpsc::channel();
         self.request_sender
-            .send(crate::worker::Command::DndRequest(DndRequest::Peek(mime_type)))
+            .send(crate::worker::Command::DndRequest(DndRequest::Peek(mime_type, reply)))
             .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::Other, "Failed to send Peek request.")
-        })?;
+                std::io::Error::new(std::io::ErrorKind::Other, "Failed to send Peek request.")
+            })?;
 
-        self.request_receiver
-            .recv()
+        answer
+            .recv_timeout(crate::state::LOAD_TIMEOUT + std::time::Duration::from_millis(500))
             .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::Other, "Failed to receive data request.")
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "Failed to receive data request.")
             })
             .and_then(|ret| {
                 D::try_from(ret?).map_err(|_| {
